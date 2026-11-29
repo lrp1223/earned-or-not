@@ -33,6 +33,12 @@
     </view>
   </view>
   
+  <!-- 趣玩入口（临时放开：联调测试拱猪用，提审前移除） -->
+  <view class="settings-card" bindtap="goFun">
+    <view class="settings-title">🎮 趣玩</view>
+    <text class="arrow">›</text>
+  </view>
+
   <!-- 设置入口 -->
   <view class="settings-card" bindtap="goSettings">
     <view class="settings-title">⚙️ 设置</view>

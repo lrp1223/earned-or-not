@@ -168,6 +168,10 @@ Page({
     wx.navigateTo({ url: '/pages/settings/settings' });
   },
 
+  goFun() {
+    wx.navigateTo({ url: '/pages/fun/fun' });
+  },
+
   editNickname() {
     var that = this;
     wx.showModal({
