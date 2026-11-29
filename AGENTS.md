@@ -44,6 +44,20 @@ cd earned-or-not-server && mvn spring-boot:run
 - **数据库变更**：一律新增 `db/migration/V<n>__xxx.sql`（Flyway，`ddl-auto: validate`），禁止修改已应用的迁移脚本、禁止改实体后靠 Hibernate 建表。
 - **小程序兼容**：老版本前端可能长期不更新，后端接口改动尽量保持向后兼容（参考 commit「排行榜头像改为公开图片URL，旧前端无需更新即可展示」的思路）。
 
+## 拱猪规则基准
+
+拱猪规则曾散落在 4 处实现互相漂移（本地版/后端/孤儿补丁/README），2026-11-29 已统一为两份同口径实现。**任何一处改动必须同步另一端并跑 `mvn test`**：
+
+- 结算：前端 `pages/gameGongzhu/gameGongzhu.js` 的 `settlePlayerScore` ↔ 后端 `GameServiceImpl.settlePlayerScore`（用例锁定：`GameServiceImplTest`）
+- AI 出牌策略：前端 `chooseAiCard` ↔ 后端 `chooseAiCard` 同口径
+
+规则内容：
+- 牌分：♠Q 猪 -100、♦J 羊 +100、♣10 变压器；红桃 H5-H10 各 -10、HJ -20、HQ -30、HK -40、HA -50；H2/H3/H4 为 0 分
+- 出牌：第一轮首张必须 ♠J；有首家花色必须跟（后端 playCard 硬校验，不信任客户端）
+- 定队：按开局猪羊持有者——同家=与对家一队，异家=猪羊两家一队
+- 结算：满红（13 红桃）净 +200（实现为 raw+400）；大满贯（猪+羊+13 红桃同收）直接计 +400，有变压器再 ×2=800；变压器 C10 与非零分牌同收 ×2、单独收下 +50（0 分红桃不算非零分牌）；最后队友分数相加平均
+- 联网版房间状态只下发查看者自己的手牌（`buildRoomState` 过滤，fail-closed），禁止回退为全量下发
+
 ## 敏感信息
 
 生产服务器 IP、SSH alias `sshmy`、微信 AppSecret、JWT 密钥、数据库密码只存在于本地 gitignore 文件和 README 示例中，不要写进代码或新文档。

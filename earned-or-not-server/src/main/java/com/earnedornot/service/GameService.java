@@ -14,7 +14,7 @@ public interface GameService {
 
     Map<String, Object> playCard(String roomCode, Long userId, Map<String, Object> card);
 
-    Map<String, Object> getRoom(String roomCode);
+    Map<String, Object> getRoom(String roomCode, Long viewerUserId);
 
     void leaveRoom(String roomCode, Long userId);
 

@@ -25,8 +25,10 @@ public class GameController {
     }
 
     @GetMapping("/rooms/{roomCode}")
-    public Result<Map<String, Object>> getRoom(@PathVariable String roomCode) {
-        return Result.ok(gameService.getRoom(roomCode));
+    public Result<Map<String, Object>> getRoom(HttpServletRequest request,
+                                               @PathVariable String roomCode) {
+        Long userId = (Long) request.getAttribute("userId");
+        return Result.ok(gameService.getRoom(roomCode, userId));
     }
 
     @PostMapping("/rooms/{roomCode}/join")

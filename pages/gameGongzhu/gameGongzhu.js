@@ -192,65 +192,65 @@ Page({
   aiPlay() {
     const playerIndex = this.data.currentPlayer;
     const hand = this.data.aiHands[playerIndex - 1];
-    const { tableCards, displayScores, currentRound } = this.data;
+    const { tableCards, currentRound } = this.data;
     const validCards = hand.filter(c => this.isValidPlay(c, hand));
-    let card = null;
+    const card = this.chooseAiCard(playerIndex, validCards, tableCards, currentRound);
+    this.playCard(playerIndex, card);
+  },
 
-    // 第一轮首家必须出黑桃J
+  // AI 出牌策略：与后端 GameServiceImpl.chooseAiCard 同口径
+  // 首攻：有羊且方块充足时出大牌争收羊；否则最小非分牌；只剩分牌时损失最小的先甩。
+  // 跟牌：桌上有羊（且无猪）或吃变压器无负分时尝试赢（出最大）；否则出最小。
+  // 垫牌：猪 > 最大分红桃 > 最小杂牌 > 损失最大分牌；变压器不主动垫。
+  chooseAiCard(playerIndex, validCards, tableCards, currentRound) {
+    const hand = this.data.aiHands[playerIndex - 1];
+    // 第一轮首攻必须出黑桃J
     if (currentRound === 1 && tableCards.length === 0) {
-      card = hand.find(c => c.id === 'SJ');
-      if (card) {
-        this.playCard(playerIndex, card);
-        return;
-      }
+      const sj = hand.find(c => c.id === 'SJ');
+      if (sj) return sj;
     }
+
+    const tablePig = tableCards.some(tc => tc.card.id === 'SQ');
+    const tableSheep = tableCards.some(tc => tc.card.id === 'DJ');
+    const tableC10 = tableCards.some(tc => tc.card.id === 'C10');
+
+    // 合并评估：若赢下本轮，将连同桌面牌一起收进
+    const myCollected = this.data.collectedScoreCards[playerIndex];
+    const wouldCollect = myCollected.concat(tableCards.map(tc => tc.card));
+    const wouldHaveNonZero = wouldCollect.some(c => SCORE_CARDS[c.id] !== undefined);
+
+    const rankMin = (a, b) => this.cardRankValue(a.rank) - this.cardRankValue(b.rank);
+    const lossAsc = (a, b) => (SCORE_CARDS[a.id] || 0) - (SCORE_CARDS[b.id] || 0); // 损失小的先出
+    const notC10 = c => c.id !== 'C10';
+    const safeCards = validCards.filter(c => SCORE_CARDS[c.id] === undefined && notC10(c));
 
     if (tableCards.length === 0) {
-      // 首家策略
-      const hasSheep = hand.some(c => c.id === 'DJ');
-      if (hasSheep && hand.filter(c => c.suit === 'D').length > 3) {
-        card = hand.find(c => c.id === 'DA') || hand.find(c => c.id === 'DK') || hand.find(c => c.id === 'DJ');
+      // 首攻：有羊且方块充足时出大牌争收羊
+      const sheep = hand.find(c => c.id === 'DJ');
+      if (sheep && hand.filter(c => c.suit === 'D').length >= 4) {
+        const lead = hand.find(c => c.id === 'DA') || hand.find(c => c.id === 'DK') || sheep;
+        if (validCards.some(c => c.id === lead.id)) return lead;
       }
-      if (!card) {
-        const safeCards = validCards.filter(c => !SCORE_CARDS[c.id] && c.id !== 'C10');
-        if (safeCards.length > 0) {
-          card = safeCards.sort((a,b) => this.cardRankValue(a.rank) - this.cardRankValue(b.rank))[0];
-        }
-      }
-    } else {
-      // 跟牌策略
-      const hasPig = tableCards.some(tc => tc.card.id === 'SQ');
-      const hasSheepOnTable = tableCards.some(tc => tc.card.id === 'DJ');
-      const hasC10OnTable = tableCards.some(tc => tc.card.id === 'C10');
-      let wantToWin = false;
-      if (hasSheepOnTable) wantToWin = true;
-      
-      // C10 策略：评估拿 C10 后的效果
-      if (hasC10OnTable) {
-        const myCollected = this.data.collectedScoreCards[playerIndex];
-        // 检查已收集的牌
-        const hasNegativeCards = myCollected.some(c => c.id === 'SQ' || c.suit === 'H'); // 猪或红桃
-        const hasPositiveCards = myCollected.some(c => c.id === 'DJ'); // 羊
-        
-        if (hasPositiveCards && !hasNegativeCards) {
-          // 只有羊，没有负分牌 → C10 翻倍是好事
-          wantToWin = true;
-        } else if (!hasPositiveCards && !hasNegativeCards) {
-          // 没有其他分数牌 → C10 单独得 +50
-          wantToWin = true;
-        }
-        // 如果有负分牌（猪或红桃），C10 翻倍会让负分更多 → 不想要
-      }
-      
-      if (wantToWin) {
-        card = validCards.sort((a,b) => this.cardRankValue(b.rank) - this.cardRankValue(a.rank))[0];
-      } else if (hasPig || tableCards.some(tc => tc.card.suit === 'H')) {
-        const trouble = validCards.find(c => c.id === 'SQ' || c.id === 'C10');
-        card = trouble || validCards.sort((a,b) => this.cardRankValue(a.rank) - this.cardRankValue(b.rank))[0];
-      }
+      if (safeCards.length > 0) return safeCards.sort(rankMin)[0];
+      return validCards.filter(notC10).sort(lossAsc)[0] || validCards[0];
     }
-    if (!card) card = validCards[Math.floor(Math.random() * validCards.length)];
-    this.playCard(playerIndex, card);
+
+    if (validCards.some(c => c.suit === this.data.leadSuit)) {
+      const follow = validCards.filter(c => c.suit === this.data.leadSuit);
+      const wantWin = (tableSheep && !tablePig) || (tableC10 && !wouldHaveNonZero);
+      if (wantWin) return follow.sort((a, b) => this.cardRankValue(b.rank) - this.cardRankValue(a.rank))[0];
+      return follow.sort(rankMin)[0];
+    }
+
+    // 垫牌：猪 > 最大分红桃 > 最小杂牌 > 损失最大分牌（变压器不主动垫）
+    const pig = validCards.find(c => c.id === 'SQ');
+    if (pig) return pig;
+    const scoringHearts = validCards.filter(c => c.suit === 'H' && SCORE_CARDS[c.id] !== undefined);
+    if (scoringHearts.length > 0) {
+      return scoringHearts.sort((a, b) => this.cardRankValue(b.rank) - this.cardRankValue(a.rank))[0];
+    }
+    if (safeCards.length > 0) return safeCards.sort(rankMin)[0];
+    return validCards.filter(notC10).sort(lossAsc)[0] || validCards[0];
   },
 
   endRound() {
@@ -330,30 +330,32 @@ Page({
     if (!isOver && winner !== 0) setTimeout(() => this.aiPlay(), 800);
   },
 
+  // 结算规则基准与后端 GameServiceImpl.settlePlayerScore 同口径（见 AGENTS.md「拱猪规则基准」）
+  settlePlayerScore(raw, myCollected) {
+    const hasPig = myCollected.some(c => c.id === 'SQ');
+    const hasSheep = myCollected.some(c => c.id === 'DJ');
+    const hasC10 = myCollected.some(c => c.id === 'C10');
+    const heartCount = myCollected.filter(c => c.suit === 'H').length;
+    // 非零分牌：只有 SCORE_CARDS 登记的牌计分，0 分红桃（H2/H3/H4）不算
+    const hasNonZeroScore = myCollected.some(c => SCORE_CARDS[c.id] !== undefined);
+
+    let settled;
+    if (heartCount === 13 && hasPig && hasSheep) {
+      settled = 400; // 大满贯：猪+100、羊+100、红桃+200
+    } else {
+      settled = raw;
+      if (heartCount === 13) settled += 400; // 满红：-200 + 400 = 净 +200
+      if (hasC10 && !hasNonZeroScore) settled += 50; // 变压器单独收下
+    }
+    if (hasC10 && hasNonZeroScore) settled *= 2; // 变压器翻倍
+    return settled;
+  },
+
   calculateFinalAverage(rawScores, collected) {
     const teams = this.data.teams;
     const final = [0,0,0,0];
     const processed = new Set();
-    const optimizedScores = rawScores.map((score, idx) => {
-      const myCollected = collected[idx];
-      const hearts = myCollected.filter(c => c.suit === 'H');
-      let finalS = score;
-      // 全红逻辑：收齐 13 张红桃，额外 +400 分
-      if (hearts.length === 13) finalS += 400;
-      // 变压器逻辑：C10 单独存在时得 50 分，有其他分数牌时翻倍
-      // "单独存在"指：没有红桃、猪、羊的任何牌
-      const hasOtherScoreCards = myCollected.some(c => 
-        c.id === 'SQ' || c.id === 'DJ' || c.suit === 'H'
-      );
-      if (myCollected.some(c => c.id === 'C10')) {
-        if (!hasOtherScoreCards) {
-          finalS = 50;    // 只有 C10，无其他分数牌
-        } else {
-          finalS *= 2;    // 有其他分数牌，翻倍
-        }
-      }
-      return finalS;
-    });
+    const optimizedScores = rawScores.map((score, idx) => this.settlePlayerScore(score, collected[idx]));
 
     for (let i = 0; i < 4; i++) {
       if (processed.has(i)) continue;

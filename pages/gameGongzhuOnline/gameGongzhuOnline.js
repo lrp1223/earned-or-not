@@ -29,8 +29,6 @@ Page({
     selectedCard: null,
     leadSuit: null,
     suitMap: SUIT_MAP,
-    pollTimer: null,
-    countdownTimer: null,
 
     showJoinInput: false,
     inputRoomId: ''

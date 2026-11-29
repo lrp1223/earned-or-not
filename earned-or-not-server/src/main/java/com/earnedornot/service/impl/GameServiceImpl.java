@@ -262,21 +262,25 @@ public class GameServiceImpl implements GameService {
 
         List<List<Map<String, String>>> hands = fromJsonGeneric(gameData.get("hands"));
         List<Map<String, String>> myHand = hands.get(currentPlayer);
-
-        // Check card is in hand
-        boolean found = myHand.removeIf(c -> c.get("id").equals(card.get("id")));
-        if (!found) {
-            throw new IllegalArgumentException("手牌中没有这张牌");
-        }
-
         List<Map<String, Object>> tableCards = fromJsonList(gameData.get("tableCards"));
         String leadSuit = (String) gameData.get("leadSuit");
         int currentRound = (int) gameData.get("currentRound");
 
-        // Validate play rules
+        // 服务端硬校验（不信任客户端）：牌在手 → 首出黑桃J → 有花色必须跟
+        boolean inHand = myHand.stream().anyMatch(c -> c.get("id").equals(card.get("id")));
+        if (!inHand) {
+            throw new IllegalArgumentException("手牌中没有这张牌");
+        }
         if (currentRound == 1 && tableCards.isEmpty() && !"SJ".equals(card.get("id"))) {
             throw new IllegalArgumentException("第一轮必须先出黑桃J");
         }
+        final String leadSuitAtPlay = leadSuit;
+        if (leadSuitAtPlay != null && !tableCards.isEmpty() && !card.get("suit").equals(leadSuitAtPlay)
+                && myHand.stream().anyMatch(c -> c.get("suit").equals(leadSuitAtPlay))) {
+            throw new IllegalArgumentException("手中还有" + suitText(leadSuitAtPlay) + "，必须跟花色");
+        }
+
+        myHand.removeIf(c -> c.get("id").equals(card.get("id")));
 
         // Apply the play
         Map<String, Object> tableEntry = new LinkedHashMap<>();
@@ -318,11 +322,11 @@ public class GameServiceImpl implements GameService {
         }
         gameRoomRepository.save(room);
 
-        return buildRoomState(roomCode, players, gameData);
+        return buildRoomState(roomCode, players, gameData, userId);
     }
 
     @Override
-    public Map<String, Object> getRoom(String roomCode) {
+    public Map<String, Object> getRoom(String roomCode, Long viewerUserId) {
         GameRoom room = gameRoomRepository.findByRoomCode(roomCode)
                 .orElseThrow(() -> new IllegalArgumentException("房间不存在"));
 
@@ -335,7 +339,7 @@ public class GameServiceImpl implements GameService {
                     new TypeReference<Map<String, Object>>() {});
         }
 
-        return buildRoomState(roomCode, players, gameData);
+        return buildRoomState(roomCode, players, gameData, viewerUserId);
     }
 
     @Override
@@ -400,21 +404,95 @@ public class GameServiceImpl implements GameService {
             }
         }
 
-        // Simple AI: prefer safe cards when leading, random otherwise
-        Map<String, String> chosen;
+        // 策略与前端 gameGongzhu.js chooseAiCard 同口径
+        Map<String, String> chosen = chooseAiCard(validCards, tableCards, gameData, playerIdx, leadSuit);
+        applyPlay(gameData, players, playerIdx, chosen, hands, tableCards, leadSuit);
+    }
+
+    /**
+     * AI 出牌策略（与前端同口径）：
+     * 首攻：有羊且方块充足时出大牌争收羊；否则出最小非分牌；只剩分牌时损失最小的先甩。
+     * 跟牌：桌上有羊（且无猪）或吃变压器无负分时尝试赢（出最大）；否则出最小。
+     * 垫牌：猪 > 最大分红桃 > 最小杂牌 > 损失最大分牌；变压器不主动垫。
+     */
+    private Map<String, String> chooseAiCard(List<Map<String, String>> validCards,
+                                             List<Map<String, Object>> tableCards,
+                                             Map<String, Object> gameData, int playerIdx, String leadSuit) {
+        boolean tablePig = containsCard(tableCards, "SQ");
+        boolean tableSheep = containsCard(tableCards, "DJ");
+        boolean tableC10 = containsCard(tableCards, "C10");
+
+        // 合并评估：若赢下本轮，将连同桌面牌一起收进
+        List<Map<String, String>> myCollected = fromJsonGenericList(gameData.get("collectedScoreCards")).get(playerIdx);
+        List<Map<String, String>> wouldCollect = new ArrayList<>(myCollected);
+        for (Map<String, Object> entry : tableCards) {
+            wouldCollect.add((Map<String, String>) entry.get("card"));
+        }
+        boolean wouldHaveNonZero = wouldCollect.stream().anyMatch(c -> SCORE_CARDS.containsKey(c.get("id")));
+
+        boolean canFollow = validCards.stream().anyMatch(c -> c.get("suit").equals(leadSuit));
+
         if (tableCards.isEmpty()) {
-            // Leading: avoid playing score cards
+            // 首攻：有羊且方块充足时出大牌争收羊
+            Optional<Map<String, String>> sheep = validCards.stream().filter(c -> "DJ".equals(c.get("id"))).findFirst();
+            long diamonds = validCards.stream().filter(c -> "D".equals(c.get("suit"))).count();
+            if (sheep.isPresent() && diamonds >= 4) {
+                Map<String, String> lead = validCards.stream()
+                        .filter(c -> "DA".equals(c.get("id")) || "DK".equals(c.get("id")))
+                        .findFirst().orElse(sheep.get());
+                return lead;
+            }
             List<Map<String, String>> safe = validCards.stream()
                     .filter(c -> !SCORE_CARDS.containsKey(c.get("id")) && !"C10".equals(c.get("id")))
+                    .sorted(Comparator.comparingInt(c -> cardRankValue(c.get("rank"))))
                     .toList();
-            chosen = safe.isEmpty() ? validCards.get(0) : safe.get(0);
-        } else {
-            // Following: play lowest valid card
-            validCards.sort(Comparator.comparingInt(c -> cardRankValue(c.get("rank"))));
-            chosen = validCards.get(0);
+            if (!safe.isEmpty()) return safe.get(0);
+            return byLossAscending(validCards).orElseGet(() -> validCards.get(0));
         }
 
-        applyPlay(gameData, players, playerIdx, chosen, hands, tableCards, leadSuit);
+        if (canFollow) {
+            List<Map<String, String>> follow = validCards.stream()
+                    .filter(c -> c.get("suit").equals(leadSuit)).toList();
+            boolean wantWin = (tableSheep && !tablePig) || (tableC10 && !wouldHaveNonZero);
+            if (wantWin) {
+                return follow.stream().max(Comparator.comparingInt(c -> cardRankValue(c.get("rank")))).orElse(follow.get(0));
+            }
+            return follow.stream().min(Comparator.comparingInt(c -> cardRankValue(c.get("rank")))).orElse(follow.get(0));
+        }
+
+        // 垫牌：猪 > 最大分红桃 > 最小杂牌 > 损失最大分牌（变压器不主动垫）
+        Optional<Map<String, String>> pig = validCards.stream().filter(c -> "SQ".equals(c.get("id"))).findFirst();
+        if (pig.isPresent()) return pig.get();
+        List<Map<String, String>> scoringHearts = validCards.stream()
+                .filter(c -> "H".equals(c.get("suit")) && SCORE_CARDS.containsKey(c.get("id")))
+                .toList();
+        if (!scoringHearts.isEmpty()) {
+            return scoringHearts.stream().max(Comparator.comparingInt(c -> cardRankValue(c.get("rank")))).orElse(scoringHearts.get(0));
+        }
+        List<Map<String, String>> safe = validCards.stream()
+                .filter(c -> !SCORE_CARDS.containsKey(c.get("id")) && !"C10".equals(c.get("id")))
+                .sorted(Comparator.comparingInt(c -> cardRankValue(c.get("rank"))))
+                .toList();
+        if (!safe.isEmpty()) return safe.get(0);
+        return byLossAscending(validCards.stream().filter(c -> !"C10".equals(c.get("id"))).toList())
+                .orElseGet(() -> validCards.get(0));
+    }
+
+    /** 分牌按损失升序（最负的先甩），变压器视为不损失排最后；入参为空时返回 empty */
+    private Optional<Map<String, String>> byLossAscending(List<Map<String, String>> cards) {
+        return cards.stream()
+                .filter(c -> !"C10".equals(c.get("id")))
+                .min(Comparator.comparingInt(c -> SCORE_CARDS.getOrDefault(c.get("id"), 0)));
+    }
+
+    private boolean containsCard(List<Map<String, Object>> tableCards, String cardId) {
+        return tableCards.stream().anyMatch(e -> cardId.equals(((Map<String, String>) e.get("card")).get("id")));
+    }
+
+    private String suitText(String suit) {
+        return switch (suit) {
+            case "S" -> "♠"; case "H" -> "♥"; case "C" -> "♣"; case "D" -> "♦"; default -> suit;
+        };
     }
 
     @SuppressWarnings("unchecked")
@@ -511,27 +589,37 @@ public class GameServiceImpl implements GameService {
         }
     }
 
-    private List<Integer> calculateFinalScores(List<Integer> rawScores,
+    // 结算规则基准（与前端 gameGongzhu.js 同口径，规则文档见项目 AGENTS.md「拱猪规则基准」）：
+    // 1) 满红：收齐 13 张红桃，净 +200（红桃原始分 -200，实现为 raw 基础上 +400）
+    // 2) 大满贯：猪、羊、13 张红桃全部同收，直接计 +400（猪+100、羊+100、红桃+200）
+    // 3) 变压器 C10：与任何非零分牌同收时全部分数 ×2；单独收下时 +50（0 分红桃 H2/H3/H4 不算非零分牌）
+    // package-private：供 GameServiceImplTest 直接锁定个人结算口径
+    int settlePlayerScore(int raw, List<Map<String, String>> collected) {
+        boolean hasPig = collected.stream().anyMatch(c -> "SQ".equals(c.get("id")));
+        boolean hasSheep = collected.stream().anyMatch(c -> "DJ".equals(c.get("id")));
+        boolean hasC10 = collected.stream().anyMatch(c -> "C10".equals(c.get("id")));
+        long heartCount = collected.stream().filter(c -> "H".equals(c.get("suit"))).count();
+        boolean hasNonZeroScore = collected.stream().anyMatch(c -> SCORE_CARDS.containsKey(c.get("id")));
+
+        int settled;
+        if (heartCount == 13 && hasPig && hasSheep) {
+            settled = 400; // 大满贯
+        } else {
+            settled = raw;
+            if (heartCount == 13) settled += 400; // 满红：-200 + 400 = 净 +200
+            if (hasC10 && !hasNonZeroScore) settled += 50; // 变压器单独收下
+        }
+        if (hasC10 && hasNonZeroScore) settled *= 2; // 变压器翻倍
+        return settled;
+    }
+
+    // package-private：供 GameServiceImplTest 直接锁定结算口径
+    List<Integer> calculateFinalScores(List<Integer> rawScores,
                                                 List<List<Map<String, String>>> collected,
                                                 Map<Integer, Integer> teams) {
         List<Integer> optimized = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
-            int score = rawScores.get(i);
-            List<Map<String, String>> myCollected = collected.get(i);
-
-            // All hearts bonus
-            long heartCount = myCollected.stream().filter(c -> "H".equals(c.get("suit"))).count();
-            if (heartCount == 13) score += 400;
-
-            // C10 transformer
-            boolean hasC10 = myCollected.stream().anyMatch(c -> "C10".equals(c.get("id")));
-            boolean hasOtherScore = myCollected.stream().anyMatch(c ->
-                    "SQ".equals(c.get("id")) || "DJ".equals(c.get("id")) || "H".equals(c.get("suit")));
-            if (hasC10) {
-                if (!hasOtherScore) score = 50;
-                else score *= 2;
-            }
-            optimized.add(score);
+            optimized.add(settlePlayerScore(rawScores.get(i), collected.get(i)));
         }
 
         // Average with teammate
@@ -549,20 +637,47 @@ public class GameServiceImpl implements GameService {
         return final_;
     }
 
+    /**
+     * 房间状态下发：手牌只回查看者自己的（其余座位置空数组），防止轮询看穿他人手牌。
+     * fail-closed：身份未知（不在房内/未登录）时不下发任何手牌。
+     */
     private Map<String, Object> buildRoomState(String roomCode, List<Map<String, Object>> players,
-                                                Map<String, Object> gameData) {
+                                                Map<String, Object> gameData, Long viewerUserId) {
         Map<String, Object> state = new LinkedHashMap<>();
         state.put("roomCode", roomCode);
         state.put("players", players);
         state.put("playerCount", players.size());
 
-        if (gameData != null) {
-            state.put("status", gameData.getOrDefault("status", "PLAYING"));
-            state.put("gameData", gameData);
-        } else {
+        if (gameData == null) {
             state.put("status", "WAITING");
+            return state;
         }
+
+        Map<String, Object> viewData = new LinkedHashMap<>(gameData);
+        if (gameData.get("hands") != null) {
+            List<List<Map<String, String>>> hands = fromJsonGeneric(gameData.get("hands"));
+            int myIndex = findSeatByUserId(players, viewerUserId);
+            List<Object> visibleHands = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                visibleHands.add(i == myIndex ? hands.get(i) : new ArrayList<>());
+            }
+            viewData.put("hands", visibleHands);
+        }
+
+        state.put("status", gameData.getOrDefault("status", "PLAYING"));
+        state.put("gameData", viewData);
         return state;
+    }
+
+    private int findSeatByUserId(List<Map<String, Object>> players, Long viewerUserId) {
+        if (viewerUserId == null) return -1;
+        for (int i = 0; i < players.size(); i++) {
+            Object seatUserId = players.get(i).get("userId");
+            if (seatUserId instanceof Number number && number.longValue() == viewerUserId) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     // ========== Helpers ==========
